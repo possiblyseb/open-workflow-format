@@ -1,11 +1,65 @@
 {
   "host": "example-host",
   "servers": [
-    { "name": "Strava",
-      "tools": [ "get_athlete_profile", { "name": "list_activities", "args": ["after", "before", "limit"] } ] },
-    { "name": "Gmail",
-      "tools": [ "search_threads", { "name": "create_draft", "args": ["to", "subject", "body"] } ] }
+    {
+      "name": "Strava",
+      "tools": [
+        "get_athlete_profile",
+        {
+          "name": "list_activities",
+          "args": [
+            "after",
+            "before",
+            "limit"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Gmail",
+      "tools": [
+        "search_threads",
+        {
+          "name": "create_draft",
+          "args": [
+            "to",
+            "subject",
+            "body"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Fathom",
+      "tools": [
+        "list_meetings",
+        {
+          "name": "get_transcript",
+          "args": [
+            "recording_id"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Linear",
+      "tools": [
+        "list_teams",
+        {
+          "name": "create_issue",
+          "args": [
+            "team",
+            "title",
+            "description"
+          ]
+        }
+      ]
+    }
   ],
-  "cli": ["git"],
-  "capabilities": ["note"]
+  "cli": [
+    "git"
+  ],
+  "capabilities": [
+    "note"
+  ]
 }

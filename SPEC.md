@@ -32,7 +32,7 @@ Automation platforms give repeatability, but they require a platform. Agents wit
 - Triggers and schedules. The host decides when a workflow runs.
 - Credentials, and the installation or connection of connectors.
 - A workflow engine. OWF defines what a runner must do, not how it is built.
-- Loops, parallel branches, and sub-workflows. See §15.
+- Parallel branches, loops inside loops, and sub-workflows. See §15.
 
 ---
 
@@ -246,7 +246,7 @@ Bindings are specific to one host. They are not part of the bundle, and producer
 
 ## 7. Steps
 
-`x-owf-steps` is an ordered list. A runner runs the steps in list order, one at a time.
+`x-owf-steps` is an ordered list. A runner runs the steps in list order, one at a time. A step can repeat for each item of a list (§7.6).
 
 ```
 x-owf-steps:
@@ -280,6 +280,7 @@ x-owf-steps:
 - `on_fail`: `stop` (the default) or `continue`. With `stop`, a failed step ends the run. With `continue`, the run goes on, and steps that need the failed step are skipped.
 - `retries`: Optional. An integer from 0 to 3. The default is 0. The number of extra attempts after a failed attempt.
 - `idempotent`: Optional boolean. A step with `effect: write` MUST NOT have `retries` greater than 0 unless `idempotent` is `true`.
+- `for_each`, `max_items`: Optional. They repeat the step for each item of a list. See §7.6.
 
 Steps MAY contain extension keys that start with `x-`.
 
@@ -319,6 +320,48 @@ A convert step applies a known, deterministic conversion (§10). The runner does
 
 A convert step always has `effect: none`. The output is the result of the conversion.
 
+### 7.6 Repeating a step: `for_each`
+
+A step of any kind MAY have `for_each`. The runner then does the step one time for each item of a list, in list order, one item at a time.
+
+```
+  - id: issues
+    tool: linear.create_issue
+    for_each: "${steps.outcomes.output.outcomes}"
+    max_items: 15
+    args:
+      title: "${item.title}"
+      description: "${item.detail}"
+    effect: write
+    checks:
+      - assert: exists(output.id)
+```
+
+- `for_each`: One reference (§8) that resolves to a list, or a list. When the value does not resolve to a list, the step fails.
+- `max_items`: Optional. An integer from 1 to 100. The default is 25. When the list has more items, the step fails before it does the first item. This limit keeps a wrong list from causing many writes.
+
+**The item.** In a step with `for_each`, two more names are available:
+
+| Name | Meaning |
+| :---- | :---- |
+| `item` | The present item of the list. |
+| `index` | The position of the present item, from 0. |
+
+They are available as references (`${item.title}`, `${index}`) in `args`, `command`, `prompt`, `input`, and `options`, and as names in the `assert` checks of the step. They are not available in `when`, which the runner evaluates one time, before the first item. They are not available in other steps.
+
+**Output and checks.**
+
+- The `output_schema` and the `checks` apply to the output of each item.
+- The output of the step is the list of the item outputs, in list order. Later steps use it as `${steps.<id>.output}`.
+- When the list is empty, the step passes, and its output is an empty list.
+- `retries` applies to each item.
+
+**Failure.** When an item fails, the step fails. The runner does not do the items after it. The items before it stay done: the run record keeps their outputs, and records the item that failed. A runner MUST resolve the action of every item before it does the first item, so that an item with missing data fails the step before any write.
+
+**Approval.** For a step with `effect: write`, a runner MAY get one approval for all items, when it shows the resolved action of each item before it does the first. Otherwise it gets approval for each item (§11.3).
+
+A step cannot contain steps. v0.1 has no loops inside loops.
+
 ---
 
 ## 8. References
@@ -331,6 +374,7 @@ A reference takes a value from the run. It has the form `${<path>}`.
 | `steps.<id>.output` | The output of an earlier step. |
 | `steps.<id>.status` | The status of an earlier step: `passed`, `failed`, or `skipped`. |
 | `run.id`, `run.started_at`, `run.date` | The id of the run, its start time (RFC 3339, UTC), and its start date (`YYYY-MM-DD`, UTC). |
+| `item`, `index` | The present item and its position, in a step with `for_each` only (§7.6). |
 
 - A path continues with `.name` for a key and `[n]` for a list item: `${steps.fetch.output[0].name}`. Use `["key"]` for a key that is not a plain name.
 - **Whole value.** When a string is exactly one reference, the result is the referenced value with its type (a list stays a list).
@@ -339,7 +383,7 @@ A reference takes a value from the run. It has the form `${<path>}`.
 - A reference to `steps.<id>` MUST refer to a step that is earlier in the list.
 - A reference that does not resolve at run time is a failed attempt of the step.
 
-References are permitted in `args`, `command`, `prompt`, `input`, and `options`.
+References are permitted in `args`, `command`, `prompt`, `input`, `options`, and `for_each`.
 
 ---
 
@@ -360,7 +404,7 @@ An `output_schema` is a JSON Schema. OWF v0.1 uses this subset, so that all vali
 `when`, `assert`, and `x-owf-success` use one small expression language. It has no assignment, no loops, and no side effects.
 
 - **Literals**: numbers, quoted strings, `true`, `false`, `null`, and lists `[a, b]`.
-- **Names**: `inputs`, `steps`, `run`, and (in the checks of a step) `output`, the output of that step.
+- **Names**: `inputs`, `steps`, `run`, and (in the checks of a step) `output`, the output of that step. In the checks of a step with `for_each`, also `item` and `index`, and `output` is the output of the present item.
 - **Paths**: `output.total`, `output.items[0]`, `steps.fetch.output["total-km"]`.
 - **Operators**: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `and`, `or`, `not`, `+`, `-`, `*`, `/`, and parentheses.
 - **Functions**:
@@ -467,7 +511,7 @@ When an agent changes a workflow, it MUST update `generated`. The earlier verifi
 - A runner MUST get the approval of a person before it does a step with `effect: write`, except in the case of the next rule. The runner shows the resolved action: the connector, the tool or command, and the arguments.
 - `approval: auto` applies only when the workflow is **human-reviewed**. Then the runner MAY do the step without asking. In all other cases, the runner treats `auto` as `required`.
 - When no person is present to approve, the runner stops before the step and reports that the run waits for approval. It MUST NOT approve for the person.
-- A runner MUST NOT do a `write` step again in the same run after it passed.
+- A runner MUST NOT do a `write` step again in the same run after it passed. In a step with `for_each`, this applies to each item. For approval of a step with `for_each`, see §7.6.
 - **Dry run.** In a dry run, the runner does all steps except those with `effect: write`. For each `write` step, it shows the resolved action and marks the step as skipped.
 
 ### 11.4 The runner does not change the workflow
@@ -514,6 +558,7 @@ A runner SHOULD write one JSON file for each run, at `.owf/runs/<run id>.json` u
 
 - `workflow` is the concept ID (OKF §2). `workflow_sha256` is the SHA-256 of the workflow file at the start of the run. `runner` is an actor (OKF §7). `bindings` is a copy of the bindings that the run used (§6.5).
 - Step `status` is one of `pending`, `passed`, `failed`, `skipped`. Run `status` is one of `running`, `succeeded`, `failed`.
+- A step with `for_each` records `items` (the list), and `iterations` (the output and the checks of each item that was done). Its `output` is the list of those outputs. When an item fails, `failed_item` records its position, its output, and its checks.
 - A skipped or failed step records a `reason`. When a run stops at a failed step, the steps that did not run are skipped. In a dry run, a skipped `write` step records the resolved action as `preview`.
 - A `write` step that a person approved records `approved_by` with a `human:` actor.
 - A run record is a runtime artifact. It is not a concept, and it is not part of the bundle (§3).
@@ -540,7 +585,8 @@ A validator MUST report an error when:
 | `E032` | A step refers to a connector or tool that the workflow does not declare, or to a connector of the wrong kind (§7.2 to §7.4). |
 | `E033` | `effect` is missing where it is required, or `effect`, `approval`, `on_fail`, `retries`, or `idempotent` has a value that is not permitted (§7.1). |
 | `E034` | A `prompt` section is not in the body or is empty, or a `convert` step has an unknown conversion or no `input` (§7.4, §7.5). |
-| `E040` | A reference is malformed, or refers to an input that is not declared or to a step that is not earlier in the list (§8). |
+| `E035` | `for_each` is not one reference or a list, or `max_items` is not an integer from 1 to 100 (§7.6). |
+| `E040` | A reference is malformed, refers to an input that is not declared or to a step that is not earlier in the list, or uses `item` or `index` in a step without `for_each` (§8). |
 | `E041` | `needs` refers to a step that is unknown or not earlier in the list. |
 | `E050` | An expression in `when`, `assert`, or `x-owf-success` does not parse, or uses a name or function that is not defined (§9.2). |
 | `E051` | A check does not have exactly one of `assert` and `judge`, or a `convert` step has a `judge` check (§9.3). |
@@ -566,7 +612,7 @@ This document specifies OWF version **0.1**, on OKF **0.3**. OWF versions have t
 
 These items stay for a future version:
 
-- Loops over a list (`for_each`), and parallel steps.
+- Parallel steps, and loops inside loops.
 - Sub-workflows: a step that runs another workflow.
 - Shared connector concepts: one `Connector` concept that many workflows refer to.
 - A step kind that runs an OKF Attested Computation (OKF §10) and gates on its attester.

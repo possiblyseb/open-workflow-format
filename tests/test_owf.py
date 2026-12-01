@@ -81,7 +81,7 @@ class TestValidate(Bundle):
     def test_examples_are_valid(self):
         code, data, out = run("validate", self.root, "--json")
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(data["workflows"]), 2)
+        self.assertEqual(len(data["workflows"]), 3)
         self.assertTrue(all(w["valid"] for w in data["workflows"]))
 
     def test_base_is_valid(self):
@@ -100,6 +100,7 @@ class TestValidate(Bundle):
             "E032": BASE.replace("tool: notes.search", "tool: notes.delete_everything"),
             "E033": BASE.replace("    effect: read\n", ""),
             "E034": BASE.replace("x-owf-steps:\n", "x-owf-steps:\n  - id: p\n    prompt: { section: Nowhere }\n"),
+            "E035": BASE.replace("    effect: write\n", "    effect: write\n    for_each: all of them\n"),
             "E040": BASE.replace("${inputs.topic}", "${inputs.nope}"),
             "E041": BASE.replace("    effect: read\n", "    effect: read\n    needs: [write]\n"),
             "E050": BASE.replace("exists(output.id)", "launch(output.id)"),
@@ -119,12 +120,22 @@ class TestValidate(Bundle):
             "E040": BASE.replace("${steps.find.output[0].title}", "${steps.write.output}"),
             "E050": BASE.replace("exists(output.id)", "exists(steps.later.output)"),
             "E052": BASE.replace("{ type: array }", "/schemas/missing.json"),
+            "E035": BASE.replace("    effect: write\n", '    effect: write\n    for_each: "${steps.find.output}"\n    max_items: 500\n'),
         }
         for want, text in cases.items():
             with self.subTest(code=want):
                 code, found = self.codes(text)
                 self.assertEqual(code, 1)
                 self.assertIn(want, found)
+
+    def test_item_is_only_defined_inside_for_each(self):
+        outside = BASE.replace("${steps.find.output[0].title}", "${item.title}")
+        self.assertIn("E040", self.codes(outside)[1])
+        inside = outside.replace("    effect: write\n", '    effect: write\n    for_each: "${steps.find.output}"\n')
+        inside = inside.replace("exists(output.id)", "exists(output.id) and index >= 0 and exists(item.title)")
+        self.assertEqual(self.codes(inside)[0], 0)
+        self.assertIn("E040", self.codes(inside.replace("${item.title}", "${index.title}"))[1])
+        self.assertIn("E050", self.codes(BASE.replace("exists(output.id)", "exists(item.title)"))[1])
 
     def test_fallback_cycle(self):
         text = BASE.replace("x-owf-connectors:\n", "x-owf-connectors:\n  - { id: a, kind: host, capability: A., fallback: b }\n"
@@ -142,7 +153,7 @@ class TestValidate(Bundle):
         self.assertEqual(code, 1)
         self.assertEqual(data["workflows"][0]["findings"][0]["code"], "E002")
         code, data, _ = run("validate", self.root, "--json")
-        self.assertEqual((code, len(data["workflows"])), (0, 2))
+        self.assertEqual((code, len(data["workflows"])), (0, 3))
 
 
 class TestPreflight(Bundle):
@@ -381,6 +392,136 @@ class TestBranching(Bundle):
         self.assertEqual(data["steps"]["tidy"]["status"], "skipped")
         code, data, _ = run("finish", rp, "--judge", '[{"ok": false, "reason": "It does not."}]')
         self.assertEqual((code, data["status"]), (1, "failed"))
+
+
+OUTCOMES = {"outcomes": [
+    {"title": "Ship the export fix", "detail": "The CSV export drops rows over ten thousand lines.", "owner": "Mia",
+     "quote": "Mia: I will ship the export fix this week."},
+    {"title": "Move the launch to March", "detail": "The team agreed that the launch moves by four weeks.", "owner": "",
+     "quote": "So we all agree, the launch moves to March."},
+    {"title": "Write the pricing page", "detail": "Marketing needs the new pricing page before the launch.",
+     "owner": "Tom", "quote": "Tom: the pricing page is mine."},
+]}
+LOOP = """---
+type: Workflow
+description: Repeats steps over a list. Use it in tests.
+x-owf-version: "0.1"
+x-owf-inputs:
+  - { name: rows, type: array, required: true }
+x-owf-steps:
+  - id: tables
+    convert: json-to-markdown-table
+    for_each: "${inputs.rows}"
+    input: "${item}"
+    checks:
+      - assert: len(output) > 0
+  - id: notes
+    prompt: "Describe table ${index}: ${steps.tables.output[0]}"
+    for_each: "${steps.tables.output}"
+    max_items: 2
+    input: "${item}"
+    retries: 1
+    output_schema: { type: string, minLength: 3 }
+x-owf-success:
+  - assert: len(steps.notes.output) == len(inputs.rows)
+---
+"""
+
+
+class TestForEach(Bundle):
+    def start_meeting(self, *extra):
+        self.assertEqual(self.preflight()[0], 0)
+        wf = self.root / "workflows" / "meeting-outcomes-to-linear.md"
+        code, data, out = run("start", wf, "--input", "recording_id=rec_42", "--input", "team=Product", *extra)
+        self.assertEqual(code, 0, out)
+        rp = data["run"]
+        self.assertEqual(data["next"]["action"]["args"], {"recording_id": "rec_42"})
+        self.assertEqual(run("record", rp, "transcript", "--output-text", "Mia: I will ship the export fix.")[0], 0)
+        return rp
+
+    def test_one_issue_for_each_outcome(self):
+        rp = self.start_meeting()
+        code, data, out = run("record", rp, "outcomes", "--output", json.dumps(OUTCOMES), "--judge", JUDGE)
+        self.assertEqual(code, 0, out)
+        nxt = data["next"]
+        self.assertEqual((nxt["step"], nxt["approval"], nxt["iteration"]["index"], nxt["iteration"]["total"]),
+                         ("issues", "required", 0, 3))
+        self.assertEqual([a["args"]["title"] for a in nxt["batch"]],
+                         ["Ship the export fix", "Move the launch to March", "Write the pricing page"])
+        self.assertEqual(nxt["action"]["args"]["team"], "Product")
+        self.assertIn('Owner: Mia\nFrom the meeting: "Mia: I will ship', nxt["action"]["args"]["description"])
+        self.assertEqual(run("record", rp, "issues", "--output", '{"id": "PRO-1"}')[0], 1)  # no approval
+        for i in range(3):
+            code, data, out = run("record", rp, "issues", "--output", json.dumps({"id": f"PRO-{i + 1}"}),
+                                  "--approved-by", "human:alex")
+            self.assertEqual((code, data["iteration"]), (0, {"index": i, "total": 3}), out)
+            if i < 2:
+                self.assertEqual(data["next"]["iteration"]["index"], i + 1)
+                self.assertEqual(data["steps"]["issues"], {"status": "pending", "items_done": f"{i + 1}/3"})
+        self.assertTrue(data["done"])
+        code, data, _ = run("finish", rp)
+        self.assertEqual((code, data["status"]), (0, "succeeded"))
+        record = json.loads(Path(rp).read_text())
+        self.assertEqual(record["steps"]["issues"]["output"], [{"id": "PRO-1"}, {"id": "PRO-2"}, {"id": "PRO-3"}])
+        self.assertEqual(len(record["steps"]["issues"]["iterations"]), 3)
+
+    def test_a_failed_item_stops_the_step_and_keeps_what_was_done(self):
+        rp = self.start_meeting()
+        run("record", rp, "outcomes", "--output", json.dumps(OUTCOMES), "--judge", JUDGE)
+        run("record", rp, "issues", "--output", '{"id": "PRO-1"}', "--approved-by", "human:alex")
+        code, data, _ = run("record", rp, "issues", "--output", '{"error": "rate limit"}', "--approved-by", "human:alex")
+        self.assertEqual((code, data["result"], data["halted_by"]), (1, "failed", "issues"))
+        self.assertIn("item 1:", data["reason"])
+        code, data, _ = run("finish", rp)
+        self.assertEqual((code, data["status"]), (1, "failed"))
+        record = json.loads(Path(rp).read_text())
+        self.assertEqual(record["steps"]["issues"]["output"], [{"id": "PRO-1"}])
+        self.assertEqual(record["steps"]["issues"]["failed_item"]["index"], 1)
+
+    def test_no_outcomes_is_a_success_with_no_issues(self):
+        rp = self.start_meeting()
+        code, data, _ = run("record", rp, "outcomes", "--output", '{"outcomes": []}', "--judge", JUDGE)
+        self.assertEqual((data["done"], data["steps"]["issues"]["status"]), (True, "passed"))
+        self.assertEqual(run("finish", rp)[1]["status"], "succeeded")
+
+    def test_dry_run_previews_every_item(self):
+        rp = self.start_meeting("--dry-run")
+        code, data, _ = run("record", rp, "outcomes", "--output", json.dumps(OUTCOMES), "--judge", JUDGE)
+        self.assertTrue(data["done"])
+        self.assertEqual(data["steps"]["issues"]["status"], "skipped")
+        self.assertEqual(len(data["steps"]["issues"]["preview"]), 3)
+
+    def test_an_item_without_a_used_key_fails_before_any_write(self):
+        rp = self.start_meeting()
+        broken = json.loads(json.dumps(OUTCOMES))
+        del broken["outcomes"][2]["owner"]
+        wf = self.root / "workflows" / "meeting-outcomes-to-linear.md"
+        self.assertIn("required: [title, detail, owner, quote]", wf.read_text())
+        code, data, _ = run("record", rp, "outcomes", "--output", json.dumps(broken), "--judge", JUDGE)
+        self.assertEqual((code, data["result"]), (1, "failed"))  # the schema catches it first
+        self.assertEqual(data["steps"]["issues"]["status"], "pending")
+
+    def test_convert_loop_item_retry_and_max_items(self):
+        wf = self.write(LOOP, "loop.md")
+        self.assertEqual(run("validate", wf)[0], 0)
+        rows = [[{"a": 1}], [{"b": 2}]]
+        code, data, out = run("start", wf, "--inputs", json.dumps({"rows": rows}))
+        self.assertEqual(code, 0, out)
+        rp = data["run"]
+        self.assertEqual(data["steps"]["tables"]["status"], "passed")
+        self.assertEqual(data["next"]["action"]["prompt"], "Describe table 0: | a |\n| --- |\n| 1 |")
+        self.assertEqual(data["next"]["action"]["input"], "| a |\n| --- |\n| 1 |")
+        code, data, _ = run("record", rp, "notes", "--output-text", "x")
+        self.assertEqual((data["result"], data["next"]["iteration"]["index"], data["next"]["attempt"]), ("retry", 0, 2))
+        run("record", rp, "notes", "--output-text", "first")
+        code, data, _ = run("record", rp, "notes", "--output-text", "second")
+        self.assertTrue(data["done"])
+        self.assertEqual(run("finish", rp)[1]["status"], "succeeded")
+        self.assertEqual(json.loads(Path(rp).read_text())["steps"]["notes"]["output"], ["first", "second"])
+        # Three items are more than max_items: 2. Nothing runs.
+        code, data, _ = run("start", wf, "--inputs", json.dumps({"rows": rows + [[{"c": 3}]]}))
+        self.assertEqual((data["done"], data["halted_by"]), (True, "notes"))
+        self.assertIn("max_items is 2", data["steps"]["notes"]["reason"])
 
 
 class TestSetup(unittest.TestCase):

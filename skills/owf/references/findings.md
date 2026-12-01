@@ -16,7 +16,8 @@
 | `E032` | A step uses a connector or tool that is not declared, or a connector of the wrong kind. | Declare the connector in `x-owf-connectors`, and add the tool to its `tools`. A `command` step needs `connector:` with a `cli` connector, and the command must start with its program. A `prompt` step can only use a `host` connector. |
 | `E033` | `effect` is missing where it is required, or a step key has a value that is not permitted. | Add `effect: read` or `effect: write` to `tool` and `command` steps. Remove `retries` from a `write` step, or add `idempotent: true` when a second call cannot do harm. |
 | `E034` | A prompt section is not in the body, or a convert step is wrong. | Add a heading with the same text as `section`, with the prompt under it. Use a conversion name from the list, and give the step an `input`. |
-| `E040` | A reference is malformed or points at nothing. | Use `${inputs.<declared name>}` or `${steps.<earlier id>.output}`. Move the step later, or declare the input. |
+| `E035` | `for_each` or `max_items` is wrong. | Give `for_each` one reference to a list, in quotes: `"${steps.find.output}"`. `max_items` is an integer from 1 to 100. |
+| `E040` | A reference is malformed or points at nothing. | Use `${inputs.<declared name>}` or `${steps.<earlier id>.output}`. Move the step later, or declare the input. `${item}` and `${index}` work only in a step with `for_each`. |
 | `E041` | `needs` names a step that is unknown or later in the list. | Name only earlier steps. |
 | `E050` | An expression does not parse, or uses an unknown name or function. | Use only the names and functions in the format reference. In step checks, the output of the step is `output`. Quote the expression in YAML when it contains `: `. |
 | `E051` | A check is malformed. | Each check has `assert` or `judge`, not both and not neither. A `convert` step can only have `assert` checks. |
@@ -51,4 +52,5 @@
 | `the inputs are not valid` | An input is missing, not declared, or of the wrong type. | Ask the user for the value. |
 | `step ... is not the current step` | Steps run in list order. | Use `next` to see the current step. |
 | `this step writes and needs the approval of a person` | The step has `effect: write`. | Show the action, get a yes, do it, then record with `--approved-by human:<id>`. |
+| `for_each has N items and max_items is M` | The list is longer than the limit of the step. No item was done. | Confirm that the list is correct. Then raise `max_items` in the workflow, or reduce the list in an earlier step. |
 | `the workflow file changed after the run started` | The file is different from the one that the run started with. | Start a new run. |
