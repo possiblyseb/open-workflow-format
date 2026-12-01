@@ -1,0 +1,11 @@
+{
+  "host": "example-host",
+  "servers": [
+    { "name": "Strava",
+      "tools": [ "get_athlete_profile", { "name": "list_activities", "args": ["after", "before", "limit"] } ] },
+    { "name": "Gmail",
+      "tools": [ "search_threads", { "name": "create_draft", "args": ["to", "subject", "body"] } ] }
+  ],
+  "cli": ["git"],
+  "capabilities": ["note"]
+}

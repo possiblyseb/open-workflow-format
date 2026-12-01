@@ -1,0 +1,21 @@
+{
+  "name": "open-workflow-format",
+  "description": "Agent skill for the Open Workflow Format (OWF).",
+  "owner": {
+    "name": "Open Workflow Format contributors"
+  },
+  "plugins": [
+    {
+      "name": "owf",
+      "source": "./skills",
+      "description": "Agent skill for the Open Workflow Format (OWF): set up, validate, and run declarative agent workflows that use connected MCP tools, with deterministic checks on each step.",
+      "version": "0.1.0",
+      "author": {
+        "name": "Open Workflow Format contributors"
+      },
+      "license": "Apache-2.0",
+      "keywords": ["owf", "open-workflow-format", "okf", "workflow", "mcp", "agent-skills"],
+      "category": "productivity"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+
+# OWF runtime files: host-specific bindings and run records (SPEC 3, 12)
+.owf/
