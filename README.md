@@ -56,11 +56,82 @@ Return `total_km` and `text`.
 
 The complete file is [examples/demo/workflows/weekly-ride-summary.md](examples/demo/workflows/weekly-ride-summary.md).
 
+## A second example: meeting outcomes to Linear issues
+
+This workflow reads a Fathom transcript, extracts the outcomes that the meeting agreed, and creates one Linear issue for each. The last step repeats with `for_each`.
+
+```yaml
+---
+type: Workflow
+title: Meeting outcomes to Linear issues
+description: Reads a Fathom meeting transcript, extracts the agreed outcomes, and creates one Linear issue for each.
+status: draft
+x-owf-version: "0.1"
+x-owf-inputs:
+  - { name: recording_id, type: string, required: true }
+  - { name: team, type: string, required: true }
+x-owf-connectors:
+  - id: fathom
+    tools: [{ name: get_transcript, aliases: [get_recording_transcript] }]
+  - id: linear
+    tools: [create_issue]
+x-owf-steps:
+  - id: transcript
+    tool: fathom.get_transcript
+    args: { recording_id: "${inputs.recording_id}" }
+    effect: read
+    checks:
+      - assert: len(output) > 0
+  - id: outcomes
+    prompt: { section: "Step: outcomes" }
+    input: "${steps.transcript.output}"
+    output_schema:
+      type: object
+      required: [outcomes]
+      properties:
+        outcomes:
+          type: array
+          maxItems: 15
+          items: { type: object, required: [title, detail, quote] }
+    checks:
+      - judge: Each outcome is a decision or an action that the meeting agreed, and its quote is in the transcript.
+  - id: issues
+    tool: linear.create_issue
+    for_each: "${steps.outcomes.output.outcomes}"
+    max_items: 15
+    args:
+      team: "${inputs.team}"
+      title: "${item.title}"
+      description: "${item.detail}\n\nFrom the meeting: ${item.quote}"
+    effect: write
+    approval: required
+    checks:
+      - assert: exists(output.id)
+x-owf-success:
+  - assert: len(steps.issues.output) == len(steps.outcomes.output.outcomes)
+---
+
+# Step: outcomes
+
+List each decision or accepted action in the transcript. For each, return `title`,
+`detail`, and `quote`: the sentence from the transcript that shows the agreement.
+Return a JSON object with one key, `outcomes`.
+```
+
+What the format does here:
+
+- The preflight confirms that the host has a Fathom server with a transcript tool and a Linear server with `create_issue`, before anything runs.
+- The schema limits the list to 15 outcomes, and `max_items` stops the step before the first issue if the list is longer.
+- Each issue is a write. The runner shows all the issues that it will create and asks one time. Each issue must come back with an id.
+- The run succeeds only when the number of issues is equal to the number of outcomes.
+
+The complete file is [examples/demo/workflows/meeting-outcomes-to-linear.md](examples/demo/workflows/meeting-outcomes-to-linear.md).
+
 ## What the format gives you
 
 | Need | How OWF does it |
 | :---- | :---- |
-| Chained steps | `x-owf-steps` runs in list order. `${steps.<id>.output}` passes data forward. `when`, `needs`, and `on_fail` control the path. |
+| Chained steps | `x-owf-steps` runs in list order. `${steps.<id>.output}` passes data forward. `when`, `needs`, and `on_fail` control the path. `for_each` repeats a step for each item of a list. |
 | Connectors | `x-owf-connectors` names what the host must supply: MCP tools, programs, or host capabilities. A preflight matches them to the host before any step runs. |
 | Known data conversions | `convert` steps run fixed conversions (CSV, JSON, YAML, JSON Lines, Markdown tables) with no model. |
 | Knowing that it succeeded | Each step has an `output_schema` and `checks`. `x-owf-success` decides the run. A deterministic tool evaluates them, not the agent. |
@@ -95,7 +166,7 @@ To run workflows, give your agent the `owf` skill. See [docs/SETUP.md](docs/SETU
 | [docs/SETUP.md](docs/SETUP.md) | The setup guide: install the skill, make a bundle, write, validate, and run a workflow. |
 | [skills/owf/](skills/owf/) | The agent skill, with three modes: set up, validate, run. |
 | [skills/owf/scripts/owf.py](skills/owf/scripts/owf.py) | The validator and run tool. One file. |
-| [examples/demo/](examples/demo/) | An example bundle with two workflows. |
+| [examples/demo/](examples/demo/) | An example bundle with three workflows. |
 | [tests/](tests/) | Tests for the tool: `python3 -m unittest discover -s tests`. |
 
 ## How a run works
@@ -113,7 +184,7 @@ The agent does the work. The tool keeps the order, resolves the data, and decide
 - **OKF** is the base. OWF adds keys and does not change OKF.
 - **Agent Skills** package instructions for an agent. OWF uses a skill as its runner.
 - **MCP** connects tools. OWF says which tools to call and in which order.
-- OWF is not a workflow engine. It has no triggers, no loops, and no parallel steps in v0.1. See SPEC.md §15.
+- OWF is not a workflow engine. It has no triggers, no parallel steps, and no loops inside loops in v0.1. See SPEC.md §15.
 
 ## Status
 

@@ -70,6 +70,7 @@ Edit `workflows/<name>.md`. Follow [references/format.md](references/format.md).
 
 - Look at the tools that you actually have before you write `x-owf-connectors`. Use the real tool names, and put other names that you know in `aliases`.
 - One step does one thing. Use a `tool` or `command` step to reach a system, a `convert` step for a known conversion, and a `prompt` step for work that needs judgment.
+- To do a step for each item of a list, add `for_each` to the step. Do not write one step for each item, and do not ask a prompt step to call a tool many times.
 - Give each step an `output_schema` or an `assert` check. Use `judge` only for what a program cannot test.
 - Mark each step that creates, changes, sends, or deletes something as `effect: write`. Leave `approval` as `required` unless the user asks for `auto`.
 - Keep `status: draft` until the user has reviewed the workflow.
@@ -169,7 +170,7 @@ Repeat until the result has `"done": true`.
 
 **a. Read `next`.** It contains the step, its `kind`, the resolved `action`, and whether `approval` is `required`.
 
-**b. Get approval when it is required.** Show the user the connector, the tool or command, and the arguments, exactly as `action` gives them. Wait for a clear yes (rule 4). If the user says no, do not do the action. Record the step with `--error "declined by the user"`, then go to step 6.
+**b. Get approval when it is required.** Show the user the connector, the tool or command, and the arguments, exactly as `action` gives them. When `next` has a `batch`, the step repeats for each item of a list: show every action in `batch` and ask one time for all of them. That approval covers only the actions that you showed. Wait for a clear yes (rule 4). If the user says no, do not do the action. Record the step with `--error "declined by the user"`, then go to step 6.
 
 **c. Do the action exactly as it is given.**
 
@@ -180,6 +181,8 @@ Repeat until the result has `"done": true`.
 | `prompt` | Follow `action.prompt`, with `action.input` as the data. If `action.host` is present, make the result with that host capability. Return what `expects.output_schema` asks for. |
 
 `convert` steps never show in `next`. The tool does them.
+
+When `next` has an `iteration`, the step has `for_each`. Do the action for that one item, record it, and read the new `next`, which gives the next item. Record each item separately, in order, with its own `--approved-by` when the step writes. Do not do the items in parallel, and do not do an item that `next` has not given you.
 
 **d. Record the output.** Write the output to a file, then:
 
@@ -196,7 +199,7 @@ python3 scripts/owf.py record <run> <step> --output-file <file>
 
 - `result: passed`: continue with the new `next`.
 - `result: retry`: the attempt failed and the step permits another attempt. Do the action again as `next` gives it.
-- `result: failed`: the step failed. If the result has `halted_by`, the run stopped. Go to step 6. Do not repair the output and do not try a different way (rule 2).
+- `result: failed`: the step failed. If the result has `halted_by`, the run stopped. Go to step 6. Do not repair the output and do not try a different way (rule 2). In a `for_each` step, the items before the failed item stay done. Report which items were done and which were not.
 
 To see the present state of a run at any time, use `python3 scripts/owf.py next <run>` or `status <run>`.
 

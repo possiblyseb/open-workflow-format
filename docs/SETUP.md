@@ -67,6 +67,8 @@ Work in this order:
    - `command`: run a program.
    - `convert`: a known conversion, with no model.
    - `prompt`: work that needs judgment, or a host-specific result such as a deck or a page.
+
+   To do a step for each item of a list, add `for_each` to the step. Example: one Linear issue for each outcome of a meeting, in [meeting-outcomes-to-linear.md](../examples/demo/workflows/meeting-outcomes-to-linear.md).
 5. **Say what success is.** Give each step an `output_schema` or an `assert`. Add `x-owf-success` for the whole run.
 6. **Mark the writes.** A step that creates, changes, sends, or deletes something has `effect: write`. It then needs approval in each run.
 

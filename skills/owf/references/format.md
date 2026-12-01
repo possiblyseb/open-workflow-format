@@ -92,6 +92,21 @@ Each step has an `id` and exactly one action key.
     effect: write
 ```
 
+Repeat a step for each item of a list with `for_each`:
+
+```
+  - id: issues
+    tool: linear.create_issue
+    for_each: "${steps.outcomes.output.outcomes}"   # one reference to a list
+    max_items: 15                                    # 1 to 100; the default is 25
+    args: { title: "${item.title}", description: "${item.detail}" }
+    effect: write
+    checks:
+      - assert: exists(output.id)                    # applies to each item
+```
+
+Inside that step, `${item}` is the present item and `${index}` is its position from 0. The output of the step is the list of the item outputs. An empty list passes. A list longer than `max_items` fails before the first item.
+
 Other step keys:
 
 | Key | Values | Default |
@@ -107,7 +122,7 @@ Other step keys:
 
 ## References
 
-`${inputs.<name>}`, `${steps.<id>.output}`, `${steps.<id>.status}`, `${run.id}`, `${run.started_at}`, `${run.date}`.
+`${inputs.<name>}`, `${steps.<id>.output}`, `${steps.<id>.status}`, `${run.id}`, `${run.started_at}`, `${run.date}`. In a step with `for_each`, also `${item}` and `${index}`.
 
 - Go deeper with `.key`, `[0]`, and `["key with spaces"]`.
 - A string that is exactly one reference keeps the type of the value. Inside a longer string, the value becomes text.
@@ -118,7 +133,7 @@ Other step keys:
 
 For `assert`, `when`, and `x-owf-success`.
 
-- Names: `output` (step checks only), `inputs`, `steps`, `run`.
+- Names: `output` (step checks only), `inputs`, `steps`, `run`. In the checks of a `for_each` step, also `item` and `index`.
 - Operators: `==` `!=` `<` `<=` `>` `>=` `in` `not in` `and` `or` `not` `+` `-` `*` `/`.
 - Functions: `len` `exists` `matches` `contains` `starts_with` `ends_with` `type_of` `lower` `upper` `sum` `min` `max` `pluck`.
 - A path that does not resolve is *missing*. `exists()` of it is false, a comparison with it is false, and any other use is an error.
@@ -160,3 +175,4 @@ Without `x-owf-success`, a run succeeded when each step passed or was skipped.
 - Keep `prompt` steps small, and make them return JSON that a schema can check.
 - Test numbers against their source: totals with `sum(pluck(...))`, counts with `len(...)`.
 - Make each write its own step, as late as possible.
+- Put a `maxItems` in the schema of a list that a `for_each` write step uses, and a `max_items` on the step.

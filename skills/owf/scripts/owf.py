@@ -88,7 +88,7 @@ TOP_KEYS = {"x-owf-version", "x-owf-inputs", "x-owf-connectors", "x-owf-steps", 
 STEP_KEYS = {
     "id", "title", "tool", "command", "prompt", "convert", "connector", "args", "input",
     "options", "effect", "approval", "when", "needs", "output_schema", "checks", "on_fail",
-    "retries", "idempotent",
+    "retries", "idempotent", "for_each", "max_items",
 }
 INPUT_KEYS = {"name", "type", "required", "default", "enum", "description"}
 CONNECTOR_KEYS = {"id", "kind", "title", "optional", "match", "tools", "command", "capability", "fallback"}
@@ -99,6 +99,8 @@ SCHEMA_KEYWORDS = {
 SCHEMA_ANNOTATIONS = {"title", "description", "$schema", "$id", "default", "examples", "format"}
 SCHEMA_TYPES = ("string", "number", "integer", "boolean", "object", "array", "null")
 RUN_NAMES = ("id", "started_at", "date")
+BASE_ROOTS = ("inputs", "steps", "run")
+LOOP_ROOTS = ("item", "index")
 
 
 # --------------------------------------------------------------------------- #
@@ -570,19 +572,21 @@ def iter_refs(value: Any):
             yield from iter_refs(v)
 
 
-def parse_ref(src: str) -> ast.Expression:
+def parse_ref(src: str, roots: tuple = BASE_ROOTS) -> ast.Expression:
     tree = parse_expr(src)
     node = tree.body
     while isinstance(node, (ast.Attribute, ast.Subscript)):
         node = node.value
     _need(isinstance(node, ast.Name), "a reference must be a path such as steps.fetch.output")
-    _need(node.id in ("inputs", "steps", "run"), f"a reference must start with inputs, steps, or run (not {node.id!r})")
+    if node.id in LOOP_ROOTS and node.id not in roots:
+        raise ExprError("'item' and 'index' exist only in a step that has for_each")
+    _need(node.id in roots, f"a reference must start with {', '.join(roots)} (not {node.id!r})")
     return tree
 
 
 def _ref_value(src: str, ctx: dict) -> Any:
     try:
-        value = _ev(parse_ref(src).body, ctx)
+        value = _ev(parse_ref(src, tuple(ctx)).body, ctx)
     except ExprError as exc:
         raise ResolveError(f"${{{src}}}: {exc}") from exc
     if value is MISSING:
@@ -1082,7 +1086,7 @@ class Workflow:
                 chain.append(cur)
                 cur = target.get("fallback")
 
-    def _check_refs(self, value: Any, where: str, earlier: list[str]) -> set[str]:
+    def _check_refs(self, value: Any, where: str, earlier: list[str], loop: bool = False) -> set[str]:
         """Check each reference in a value. Return the ids of steps whose output is used."""
         needed: set[str] = set()
         input_names = {i["name"] for i in self.inputs}
@@ -1090,14 +1094,19 @@ class Workflow:
             self.err("E040", f"{where}: a '${{' has no closing '}}'")
         for src in iter_refs(value):
             try:
-                tree = parse_ref(src)
+                tree = parse_ref(src, BASE_ROOTS + (LOOP_ROOTS if loop else ()))
             except ExprError as exc:
                 self.err("E040", f"{where}: reference ${{{src}}}: {exc}")
                 continue
             use = expr_usage(tree)
             root = next(iter(use["roots"]), None)
             parts = _path_parts(tree.body)
-            if root == "inputs":
+            if root == "index":
+                if len(parts) != 1:
+                    self.err("E040", f"{where}: ${{{src}}}: 'index' is a number and has no keys")
+            elif root == "item":
+                pass
+            elif root == "inputs":
                 if len(parts) < 2 or parts[1] not in input_names:
                     self.err("E040", f"{where}: ${{{src}}} refers to an input that is not declared")
             elif root == "run":
@@ -1200,8 +1209,25 @@ class Workflow:
                 earlier.append(sid)
                 continue
             kind = actions[0]
-            step: dict[str, Any] = {"id": sid, "title": item.get("title"), "kind": kind, "connector": None}
+            step: dict[str, Any] = {"id": sid, "title": item.get("title"), "kind": kind, "connector": None,
+                                    "for_each": None, "max_items": 25}
             needed: set[str] = set()
+            loop = "for_each" in item
+            if loop:
+                each = item["for_each"]
+                if not (isinstance(each, list) or (isinstance(each, str) and WHOLE_REF_RE.match(each.strip()))):
+                    self.err("E035", f"{where}: 'for_each' must be one reference to a list, such as "
+                                     '"${steps.find.output}", or a list')
+                else:
+                    step["for_each"] = each.strip() if isinstance(each, str) else each
+                    needed |= self._check_refs(each, where + " for_each", earlier)
+                limit = item.get("max_items", 25)
+                if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+                    self.err("E035", f"{where}: 'max_items' must be an integer from 1 to 100")
+                else:
+                    step["max_items"] = limit
+            elif "max_items" in item:
+                self.warn("W104", f"{where}: 'max_items' has no meaning without 'for_each'")
 
             if kind == "tool":
                 ref = item["tool"]
@@ -1222,7 +1248,7 @@ class Workflow:
                     self.err("E033", f"{where}: 'args' must be a mapping")
                     args = {}
                 step["args"] = args
-                needed |= self._check_refs(args, where, earlier)
+                needed |= self._check_refs(args, where, earlier, loop)
             elif kind == "command":
                 command, cid = item["command"], item.get("connector")
                 conn = self.connectors.get(cid) if isinstance(cid, str) else None
@@ -1240,7 +1266,7 @@ class Workflow:
                         self.err("E032", f"{where}: the command must start with {conn.get('command')!r}, the program "
                                          f"of connector {cid!r}")
                 step["command"] = command
-                needed |= self._check_refs(command, where, earlier)
+                needed |= self._check_refs(command, where, earlier, loop)
             elif kind == "prompt":
                 prompt = item["prompt"]
                 text = None
@@ -1254,7 +1280,7 @@ class Workflow:
                 else:
                     self.err("E031", f"{where}: 'prompt' must be a string or {{ section: <heading> }}")
                 step["prompt"] = text or ""
-                needed |= self._check_refs(text or "", where + " prompt", earlier)
+                needed |= self._check_refs(text or "", where + " prompt", earlier, loop)
                 cid = item.get("connector")
                 if cid is not None:
                     conn = self.connectors.get(cid) if isinstance(cid, str) else None
@@ -1280,12 +1306,12 @@ class Workflow:
                     self.err("E033", f"{where}: 'options' must be a mapping")
                     options = {}
                 step["options"] = options
-                needed |= self._check_refs(options, where, earlier)
+                needed |= self._check_refs(options, where, earlier, loop)
 
             if kind in ("prompt", "convert"):
                 step["input"] = item.get("input")
                 step["has_input"] = "input" in item
-                needed |= self._check_refs(item.get("input"), where, earlier)
+                needed |= self._check_refs(item.get("input"), where, earlier, loop)
             if kind in ("tool", "command") and "connector" in item and kind == "tool":
                 self.warn("W104", f"{where}: 'connector' is not used on a tool step (the tool value names it)")
 
@@ -1337,7 +1363,8 @@ class Workflow:
                 if self._check_expr(item["when"], where + " when", ("inputs", "steps", "run"), earlier):
                     step["when"] = str(item["when"]).strip()
             step["output_schema"] = self._schema(item["output_schema"], where) if "output_schema" in item else None
-            step["checks"] = self._checks(item.get("checks"), where, ("output", "inputs", "steps", "run"), earlier)
+            step["checks"] = self._checks(item.get("checks"), where,
+                                          ("output",) + BASE_ROOTS + (LOOP_ROOTS if loop else ()), earlier)
             if kind == "convert" and any("judge" in c for c in step["checks"]):
                 self.err("E051", f"{where}: a convert step is deterministic and can only have 'assert' checks")
             self.steps.append(step)
@@ -1676,6 +1703,85 @@ def build_action(run: dict, wf: Workflow, step: dict, ctx: dict) -> dict:
     return action
 
 
+def _why(results: list[dict]) -> str:
+    return "; ".join(f"{r.get('assert') or r.get('judge') or 'output_schema'}: {r.get('reason', '')}"
+                     for r in results if not r["ok"])
+
+
+def _fail(run: dict, step: dict, reason: str, **fields: Any) -> dict | None:
+    """Mark a step as failed. Returns the result to give back when the step stops the run."""
+    settle(run, step, "failed", reason=reason, **fields)
+    return {"done": True, "halted_by": step["id"]} if step["on_fail"] == "stop" else None
+
+
+def _payload(run: dict, step: dict, st: dict, action: dict, attempt: int) -> dict:
+    payload = {
+        "step": step["id"], "title": step["title"], "kind": step["kind"], "effect": step["effect"],
+        "approval": "required" if needs_approval(run, step) else "not needed",
+        "attempt": attempt, "max_attempts": step["retries"] + 1,
+        "action": action,
+        "expects": {"output_schema": step["output_schema"],
+                    "asserts": [c["assert"] for c in step["checks"] if "assert" in c],
+                    "judges": [c["judge"] for c in step["checks"] if "judge" in c]},
+    }
+    if st.get("last_failure"):
+        payload["last_failure"] = st["last_failure"]
+    return payload
+
+
+def _advance_loop(run: dict, wf: Workflow, step: dict, ctx: dict) -> dict | None:
+    """A for_each step (SPEC 7.6). Returns a result to give back, or None to go on to the next step."""
+    st = run["steps"][step["id"]]
+    if "items" not in st:
+        try:
+            items = resolve(step["for_each"], ctx)
+        except ResolveError as exc:
+            return _fail(run, step, f"for_each: {exc}")
+        if not isinstance(items, list):
+            return _fail(run, step, f"for_each must resolve to a list (it is {_type_of(items)})")
+        if len(items) > step["max_items"]:
+            return _fail(run, step, f"for_each has {len(items)} items and max_items is {step['max_items']}: "
+                                    "no item was done")
+        st["items"], st["iterations"] = items, []
+    items, done = st["items"], st["iterations"]
+
+    def outputs() -> list:
+        return [d["output"] for d in done]
+
+    if step["kind"] == "convert":
+        for i in range(len(done), len(items)):
+            local = dict(ctx, item=items[i], index=i)
+            try:
+                output = run_conversion(step["convert"], resolve(step["input"], local),
+                                        resolve(step["options"], local))
+            except (ResolveError, ConvertError) as exc:
+                return _fail(run, step, f"item {i}: {exc}", output=outputs())
+            ok, results = apply_checks(step, output, local, None)
+            if not ok:
+                return _fail(run, step, f"item {i}: {_why(results)}", output=outputs(),
+                             failed_item={"index": i, "output": output, "checks": results})
+            done.append({"output": output, "checks": results})
+        st["attempts"] = len(done)
+        settle(run, step, "passed", output=outputs())
+        return None
+    try:
+        actions = [build_action(run, wf, step, dict(ctx, item=items[i], index=i))
+                   for i in range(len(done), len(items))]
+    except ResolveError as exc:
+        return _fail(run, step, str(exc), output=outputs())
+    if not actions:
+        settle(run, step, "passed", output=outputs())
+        return None
+    if run.get("dry_run") and step["effect"] == "write":
+        settle(run, step, "skipped", reason="dry run: a write step is not done", preview=actions)
+        return None
+    payload = _payload(run, step, st, actions[0], st.get("item_attempts", 0) + 1)
+    payload["iteration"] = {"index": len(done), "total": len(items), "item": items[len(done)]}
+    if payload["approval"] == "required" and len(actions) > 1:
+        payload["batch"] = actions
+    return {"done": False, "next": payload}
+
+
 def advance(run: dict, wf: Workflow) -> dict:
     """Settle every step that needs no agent work, and return what to do next."""
     if halted_by(run, wf):
@@ -1698,59 +1804,53 @@ def advance(run: dict, wf: Workflow) -> dict:
             try:
                 go = bool(eval_expr(step["when"], ctx))
             except ExprError as exc:
-                settle(run, step, "failed", reason=f"when: {exc}")
-                if step["on_fail"] == "stop":
-                    return {"done": True, "halted_by": sid}
+                res = _fail(run, step, f"when: {exc}")
+                if res:
+                    return res
                 continue
             if not go:
                 settle(run, step, "skipped", reason=f"when is false: {step['when']}")
                 continue
-        try:
-            if step["kind"] == "convert":
-                value = resolve(step["input"], ctx)
-                options = resolve(step["options"], ctx)
-            else:
-                action = build_action(run, wf, step, ctx)
-        except ResolveError as exc:
-            settle(run, step, "failed", reason=str(exc))
-            if step["on_fail"] == "stop":
-                return {"done": True, "halted_by": sid}
+        if not st.get("started_at"):
+            st["started_at"] = iso(now_utc())
+        if step["for_each"] is not None:
+            res = _advance_loop(run, wf, step, ctx)
+            if res:
+                return res
             continue
         if step["kind"] == "convert":
             st["attempts"] = 1
             try:
-                output = run_conversion(step["convert"], value, options)
-            except ConvertError as exc:
-                settle(run, step, "failed", reason=str(exc))
+                output = run_conversion(step["convert"], resolve(step["input"], ctx), resolve(step["options"], ctx))
+            except (ResolveError, ConvertError) as exc:
+                res = _fail(run, step, str(exc))
             else:
                 ok, results = apply_checks(step, output, ctx, None)
-                settle(run, step, "passed" if ok else "failed", output=output, checks=results)
-            if run["steps"][sid]["status"] == "failed" and step["on_fail"] == "stop":
-                return {"done": True, "halted_by": sid}
+                res = None
+                if ok:
+                    settle(run, step, "passed", output=output, checks=results)
+                else:
+                    res = _fail(run, step, _why(results), output=output, checks=results)
+            if res:
+                return res
+            continue
+        try:
+            action = build_action(run, wf, step, ctx)
+        except ResolveError as exc:
+            res = _fail(run, step, str(exc))
+            if res:
+                return res
             continue
         if run.get("dry_run") and step["effect"] == "write":
             settle(run, step, "skipped", reason="dry run: a write step is not done", preview=action)
             continue
-        if not st.get("started_at"):
-            st["started_at"] = iso(now_utc())
-        judges = [c["judge"] for c in step["checks"] if "judge" in c]
-        payload = {
-            "step": sid, "title": step["title"], "kind": step["kind"], "effect": step["effect"],
-            "approval": "required" if needs_approval(run, step) else "not needed",
-            "attempt": st.get("attempts", 0) + 1, "max_attempts": step["retries"] + 1,
-            "action": action,
-            "expects": {"output_schema": step["output_schema"],
-                        "asserts": [c["assert"] for c in step["checks"] if "assert" in c],
-                        "judges": judges},
-        }
-        if st.get("last_failure"):
-            payload["last_failure"] = st["last_failure"]
-        return {"done": False, "next": payload}
+        return {"done": False, "next": _payload(run, step, st, action, st.get("attempts", 0) + 1)}
     return {"done": True, "halted_by": None}
 
 
 def summary(run: dict) -> dict:
     return {sid: ({"status": st["status"]} | ({"reason": st["reason"]} if st.get("reason") else {})
+                  | ({"items_done": f"{len(st['iterations'])}/{len(st['items'])}"} if "items" in st else {})
                   | ({"preview": st["preview"]} if st.get("preview") else {}))
             for sid, st in run["steps"].items()}
 
@@ -2088,7 +2188,12 @@ def cmd_record(args: argparse.Namespace) -> int:
     step = next(s for s in wf.steps if s["id"] == args.step)
     st = run["steps"][args.step]
     ctx = run_ctx(run)
+    loop = step["for_each"] is not None
+    index = len(st["iterations"]) if loop else None
+    if loop:
+        ctx = dict(ctx, item=st["items"][index], index=index)
     judge_count = sum(1 for c in step["checks"] if "judge" in c)
+    approved: dict = {}
 
     if args.error is not None:
         ok, results, output = False, [], None
@@ -2116,28 +2221,41 @@ def cmd_record(args: argparse.Namespace) -> int:
                                 "action to the user before you do it. After they approve and you do it, record "
                                 "it with --approved-by human:<id>. Never approve for the user."})
                 return 1
-            st["approved_by"] = args.approved_by
+            approved = {"approved_by": args.approved_by}
         judges = _read_judges(args.judge, judge_count, f"step {args.step!r}")
         ok, results = apply_checks(step, output, ctx, judges)
-        failure = "; ".join(f"{r.get('assert') or r.get('judge') or 'output_schema'}: {r.get('reason', '')}"
-                            for r in results if not r["ok"])
+        failure = _why(results)
 
     st["attempts"] = st.get("attempts", 0) + 1
+    tries = st["attempts"]
+    if loop:
+        st["item_attempts"] = st.get("item_attempts", 0) + 1
+        tries = st["item_attempts"]
     if ok:
         st.pop("last_failure", None)
-        settle(run, step, "passed", output=output, checks=results)
+        if loop:
+            st["iterations"].append({"output": output, "checks": results, **approved})
+            st["item_attempts"] = 0
+        else:
+            settle(run, step, "passed", output=output, checks=results, **approved)
         result = "passed"
-    elif st["attempts"] <= step["retries"]:
+    elif tries <= step["retries"]:
         st["last_failure"] = failure
         result = "retry"
     else:
-        settle(run, step, "failed", output=output, checks=results, reason=failure)
         st.pop("last_failure", None)
+        if loop:
+            failure = f"item {index}: {failure}"
+            settle(run, step, "failed", output=[d["output"] for d in st["iterations"]], reason=failure,
+                   failed_item={"index": index, "output": output, "checks": results})
+        else:
+            settle(run, step, "failed", output=output, checks=results, reason=failure)
         result = "failed"
     nxt = advance(run, wf)
     save_run(run_path, run)
     emit({"ok": result == "passed", "recorded": True, "step": args.step, "result": result,
-          "attempts": st["attempts"], "checks": results,
+          **({"iteration": {"index": index, "total": len(st["items"])}} if loop else {}),
+          "attempts": tries, "checks": results,
           **({"reason": failure} if result != "passed" else {}),
           "steps": summary(run), **nxt})
     return 0 if result == "passed" else 1
